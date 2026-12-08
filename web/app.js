@@ -61,16 +61,12 @@ function bootData(){
 
 const store = {
   lastSaveErr: "",        // 上次 localStorage 写入失败的原因（配额超限等）
-  platform: "",           // win / mac / linux，由服务端注入
-  customChrome: true,     // 是否使用自绘标题栏（只有 Windows 是）
   async ready(){
     const bd = bootData();
     if (bd) {
       // 服务端注入模式：数据已经在这儿了，同步可用
       items = Array.isArray(bd.items) ? bd.items : [];
       cfg = Object.assign({}, DEFAULT_APPEARANCE, bd.cfg || {});
-      store.platform = bd.platform || "win";
-      store.customChrome = bd.customChrome !== false;
       api = bridgeReady();          // 桥此时一般已就绪；没有也不影响数据
       return api ? "server+pywebview" : "server";
     }
@@ -88,12 +84,14 @@ const store = {
     return api ? "pywebview" : "browser";
   },
   async saveItems(){
-    if (api && api.save_items) { try { await api.save_items(items); return true; } catch(e){} }
+    const br = (typeof getApi === "function" ? getApi() : null) || api;
+    if (br && br.save_items) { try { await br.save_items(items); return true; } catch(e){} }
     try { localStorage.setItem("fenjue_items", JSON.stringify(items)); } catch(e){}
     return true;
   },
   async saveCfg(){
-    if (api && api.save_cfg) { try { await api.save_cfg(cfg); return true; } catch(e){} }
+    const br = (typeof getApi === "function" ? getApi() : null) || api;
+    if (br && br.save_cfg) { try { await br.save_cfg(cfg); return true; } catch(e){} }
     /* ★ 浏览器模式：localStorage 只有约 5MB。
        壁纸是 data URL，一张 4K 图就能撑爆配额。撑爆时必须让用户知道，
        否则表现为"设置改了但重启就没了"——最难查的那种毛病。 */
@@ -226,8 +224,9 @@ function statusErr(msg){
 
 /* 复制（pywebview 用 Python 剪贴板，浏览器用 Clipboard API） */
 async function copyText(text){
-  if (api) {
-    try { await api.copy(text); return true; } catch(e){}
+  const br = (typeof getApi === "function" ? getApi() : null) || api;
+  if (br && br.copy) {
+    try { await br.copy(text); return true; } catch(e){}
   }
   try {
     if (navigator.clipboard && window.isSecureContext) {
@@ -888,9 +887,11 @@ async function applyCustom(){
 
 /* ---------------- 设置 ---------------- */
 async function openSettings(){
-  if (api) {
+  /* 桥可能比 store.ready() 晚到，这里现取一次，别依赖启动时的 api 快照 */
+  const br = (typeof getApi === "function" ? getApi() : null) || api;
+  if (br) {
     try {
-      const p = await api.paths();
+      const p = await br.paths();
       $("pPrompts").textContent = p.prompts;
       $("pConfig").textContent = p.config;
     } catch(e){ $("pPrompts").textContent = "（读取失败）"; }
@@ -898,6 +899,9 @@ async function openSettings(){
     $("pPrompts").textContent = "浏览器 localStorage（无文件）";
     $("pConfig").textContent = "浏览器 localStorage（无文件）";
   }
+  $("apiBase").value  = cfg.apiBase  || "";
+  $("apiKey").value   = cfg.apiKey   || "";
+  $("apiModel").value = cfg.apiModel || "";
   $("settingsMask").classList.add("on");
 }
 
@@ -1096,19 +1100,6 @@ async function toggleMax(){
 
 function initWindowControls(){
   DBG.initCalls++;
-
-  /* ★ macOS / Linux：用原生标题栏，没有自绘窗口可管。
-     自绘标题栏和那三个按钮在 mac 上完全不该出现 ——
-     苹果用户要的是左上角红黄绿，自己画一套看着就不对。
-     这里直接给 body 挂 has-chrome（CSS 会隐藏标题栏和按钮），
-     然后什么都不绑。 */
-  if (!store.customChrome) {
-    document.body.classList.add("has-chrome");
-    document.documentElement.classList.add("native-chrome");
-    DBG.step = "initWindowControls:native-chrome(" + (store.platform || "?") + ")";
-    return;
-  }
-
   if (window.__WINCTL__) { DBG.step = "initWindowControls:done"; return; }
   window.__WINCTL__ = true;
   DBG.step = "initWindowControls:running";
@@ -1324,6 +1315,15 @@ async function init(){
   on("btnCustom", "onclick", openCustom);
   on("btnSettings", "onclick", openSettings);
 
+  /* 提示词优化页（二级页面）绑定 */
+  on("btnOptPage", "onclick", openOptPage);
+  on("optBack", "onclick", closeOptPage);
+  on("optClear", "onclick", clearOptPage);
+  on("optRun", "onclick", runOptimize);
+  on("optCopy", "onclick", copyOptResult);
+  on("settingsSave", "onclick", saveApiSettings);
+  on("apiKeyEye", "onclick", toggleApiKeyEye);
+
   on("editCancel", "onclick", closeEdit);
   on("editSave", "onclick", saveEdit);
   on("fBody", "oninput", () => { $("fCount").textContent = $("fBody").value.length + " 字符"; });
@@ -1398,7 +1398,11 @@ async function init(){
 
   // 性能模式的事件已在上面以 switch 形式绑定，这里不再重复绑定
 
-  on("settingsClose", "onclick", () => $("settingsMask").classList.remove("on"));
+  on("settingsClose", "onclick", async () => {
+    /* 关掉时也存一次：用户改完直接点关闭是常态，不该白改 */
+    if (typeof saveApiSettings === "function") await saveApiSettings(true);
+    $("settingsMask").classList.remove("on");
+  });
   on("openDataDir", "onclick", async () => { if (api) await api.open_data_dir(); });
   on("devLink", "onclick", async e => {
     e.preventDefault();
@@ -1434,6 +1438,11 @@ async function init(){
       hideMenu();
       /* 手机上：先返回列表，再考虑关弹窗 —— 符合"一层一层退"的直觉 */
       const anyModal = document.querySelector(".modal-mask.on");
+      /* 优化页是二级页面，Esc 先退出它 */
+      if (!anyModal && $("optPage") && $("optPage").classList.contains("on")) {
+        closeOptPage();
+        return;
+      }
       if (!anyModal && isPhone() && document.body.classList.contains("m-detail")) {
         showListOnMobile();
         return;
@@ -1473,7 +1482,253 @@ async function init(){
      结果打开软件要愣 5 秒。 */
   ensureBridge().catch(e => { DBG.err = "ensureBridge:" + e; });
 
+  /* ★ 桥兜底轮询：
+     pywebview 的注入时机不定，ensureBridge() 里 waitForBridge 可能在桥出现
+     之前就超时返回 null（尤其是 pywebview 还没派发 ready 的时候）。
+     一旦漏掉，api 会一直是 null —— 表现就是设置里显示"浏览器 localStorage"、
+     保存不落盘、文件对话框失灵。这里每 400ms 现取一次，拿到就补上。 */
+  let bridgeTries = 0;
+  const bridgeTimer = setInterval(() => {
+    const b = getApi();
+    if (b) {
+      clearInterval(bridgeTimer);
+      if (!api) {
+        api = b;
+        try { applyWallpaper(); } catch(e){}
+      }
+      return;
+    }
+    if (++bridgeTries > 150) clearInterval(bridgeTimer);   // 最多等 60 秒
+  }, 400);
+
   window.__FENJUE_READY__ = true;
+}
+
+/* ============================================================
+   二级页面：提示词优化（面向 Nano Banana 2 图生图）
+   ------------------------------------------------------------
+   独立页面，不碰提示词库里的内容：
+   左边粘贴原文 → 点优化 → 右边流式出结果 → 复制走下一步。
+   设置里配置「API 节点 / Key / 模型」，存在 config.json。
+   请求直接从前端发到 API（DeepSeek 官方支持 CORS）。
+   ============================================================ */
+
+const OPT_DEFAULT_BASE  = "https://api.deepseek.com";
+const OPT_DEFAULT_MODEL = "deepseek-chat";
+
+/* 图生图专用的系统提示词。
+   Nano Banana 2 是自然语言驱动的图像模型，SD 那套参数咒语基本没用，
+   所以重点放在：明确「保持什么 / 改什么」、具体化视觉描述、去掉自相矛盾。 */
+const OPT_SYSTEM_PROMPT = [
+  "你是资深 AI 图像提示词工程师，专精 Nano Banana 2（Gemini 图像模型）的图生图与图像编辑。",
+  "用户会给你一段他平时用的图生图提示词（可能带前缀、尾缀或 SD 风格的参数词），请把它改写成一段更清晰、更具体、能直接被图像模型执行的提示词。",
+  "",
+  "改写要求：",
+  "1. 只保留用户想要的改动，不擅自添加新主体、新场景、新风格。",
+  "2. 明确区分「保持不变」和「要修改」：参考图的主体身份、五官、姿态、构图、机位、光影方向、背景关系默认保持，除非用户明确要求改。",
+  "3. 把模糊描述具体化：主体与动作、环境、光线（方向/软硬/色温）、材质、色彩、镜头景别、画面质感。",
+  "4. 去掉互相冲突或模型无法执行的指令（例如同时要求「保持原构图」又要「换成全身照」）。",
+  "5. 参数咒语（masterpiece、best quality、highres:1.2、raw photo 之类）不要单独堆在末尾，能融进描述就融进去，只保留真正有用的少量。",
+  "6. 用自然语言写，可以分短段落，不要用 Markdown 标题或代码块。",
+  "7. 只输出改写后的提示词正文，不要解释、不要前言、不要问候。",
+  "8. 语言跟随原文：中文原文输出中文，英文原文输出英文。"
+].join("\n");
+
+let optBusy = false;
+let optCtrl = null;
+
+function optConfig(){
+  return {
+    base : String(cfg.apiBase  || "").trim() || OPT_DEFAULT_BASE,
+    key  : String(cfg.apiKey   || "").trim(),
+    model: String(cfg.apiModel || "").trim() || OPT_DEFAULT_MODEL,
+  };
+}
+
+/* 拼接 chat/completions 地址：
+   根地址 → +/v1/chat/completions；以 /v1 结尾 → +/chat/completions；
+   已经是完整地址就原样用。 */
+function optChatUrl(base){
+  let b = String(base || "").trim().replace(/\/+$/, "");
+  if (!b) b = OPT_DEFAULT_BASE;
+  if (/\/chat\/completions$/i.test(b)) return b;
+  if (/\/v\d+(?:beta)?$/i.test(b)) return b + "/chat/completions";
+  return b + "/v1/chat/completions";
+}
+
+/* 去掉模型偶尔自作主张加的 ``` 代码块包裹 */
+function stripFence(s){
+  const t = String(s || "").trim();
+  const m = t.match(/^```[a-zA-Z0-9_-]*\s*\r?\n([\s\S]*?)\r?\n?```$/);
+  if (m) return m[1].trim();
+  return t.replace(/^```[a-zA-Z0-9_-]*\s*\r?\n?/, "").replace(/\r?\n?```$/, "").trim();
+}
+
+function optState(text, isErr){
+  const el = $("optState");
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = "opt-state" + (isErr ? " err" : "");
+  el.title = "";
+}
+
+function abortOpt(){
+  if (optCtrl) { try { optCtrl.abort(); } catch(e){} optCtrl = null; }
+  optBusy = false;
+  if ($("optRun")) $("optRun").disabled = false;
+}
+
+function openOptPage(){
+  abortOpt();
+  $("optPage").classList.add("on");
+  $("optPage").setAttribute("aria-hidden", "false");
+  optState("");
+  /* 左框空着等粘贴；上次没清的内容保留，别擅自清掉 */
+  setTimeout(() => {
+    if ($("optSrc") && !$("optSrc").value.trim()) $("optSrc").focus();
+  }, 60);
+}
+
+function closeOptPage(){
+  abortOpt();
+  $("optPage").classList.remove("on");
+  $("optPage").setAttribute("aria-hidden", "true");
+}
+
+function clearOptPage(){
+  $("optSrc").value = "";
+  $("optOut").value = "";
+  optState("");
+  $("optSrc").focus();
+}
+
+async function copyOptResult(){
+  const t = $("optOut").value.trim();
+  if (!t) { toast("还没有优化结果", true); return; }
+  const ok = await copyText(t);
+  toast(ok ? "已复制优化结果" : "复制失败", !ok);
+}
+
+async function runOptimize(){
+  if (optBusy) return;
+  const c = optConfig();
+  if (!c.key) { toast("请先在设置里填写 API Key", true); openSettings(); return; }
+  const src = $("optSrc").value.trim();
+  if (!src) { toast("先把原文粘贴到左边", true); $("optSrc").focus(); return; }
+
+  const out = $("optOut");
+  out.value = "";
+  optBusy = true;
+  optState("优化中…");
+  if ($("optRun")) $("optRun").disabled = true;
+
+  const ctrl = new AbortController();
+  optCtrl = ctrl;
+  try {
+    const res = await fetch(optChatUrl(c.base), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + c.key,
+      },
+      body: JSON.stringify({
+        model: c.model,
+        stream: true,
+        temperature: 0.6,
+        messages: [
+          { role: "system", content: OPT_SYSTEM_PROMPT },
+          { role: "user",   content: "请优化下面这段图生图提示词：\n\n" + src },
+        ],
+      }),
+      signal: ctrl.signal,
+    });
+
+    if (!res.ok) {
+      let msg = "HTTP " + res.status;
+      try {
+        const j = await res.json();
+        msg = (j.error && (j.error.message || j.error.code)) || j.message || msg;
+      } catch(e){}
+      throw new Error(msg);
+    }
+
+    const ctype = (res.headers.get("content-type") || "").toLowerCase();
+    if (!ctype.includes("event-stream")) {
+      /* 有的中转节点不支持流式，会直接回整段 JSON */
+      const j = await res.json();
+      const txt = j && j.choices && j.choices[0] &&
+                  (j.choices[0].message || {}).content;
+      out.value = stripFence(txt || "");
+      optState(out.value ? ("完成 · " + out.value.length + " 字符") : "返回为空");
+    } else {
+      const reader = res.body.getReader();
+      const dec = new TextDecoder("utf-8");
+      let buf = "", acc = "";
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buf += dec.decode(chunk.value, { stream: true });
+        let i;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, i).replace(/\r$/, "").trim();
+          buf = buf.slice(i + 1);
+          if (!line || !line.startsWith("data:")) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === "[DONE]") continue;
+          try {
+            const j = JSON.parse(payload);
+            const ch = j.choices && j.choices[0];
+            const piece = ch && ((ch.delta && ch.delta.content) ||
+                                 (ch.message && ch.message.content));
+            if (piece) { acc += piece; out.value = acc; out.scrollTop = out.scrollHeight; }
+          } catch(e){}
+        }
+      }
+      out.value = stripFence(acc);
+      optState(out.value ? ("完成 · " + out.value.length + " 字符") : "返回为空");
+    }
+  } catch (e) {
+    if (e && e.name === "AbortError") {
+      optState("已取消");
+    } else {
+      const m = String((e && e.message) || e);
+      /* 头部只放短状态，完整错误去 toast 和底部状态栏看 */
+      const short = m.length > 48 ? m.slice(0, 48) + "…" : m;
+      optState("失败：" + short, true);
+      if ($("optState")) $("optState").title = m;
+      toast("优化失败：" + m, true);
+      statusErr("优化失败：" + m);
+    }
+  } finally {
+    optBusy = false;
+    if (optCtrl === ctrl) optCtrl = null;
+    if ($("optRun")) $("optRun").disabled = false;
+  }
+}
+
+async function saveApiSettings(silent){
+  const base  = $("apiBase")  ? $("apiBase").value.trim()  : (cfg.apiBase  || "");
+  const key   = $("apiKey")   ? $("apiKey").value.trim()   : (cfg.apiKey   || "");
+  const model = $("apiModel") ? $("apiModel").value.trim() : (cfg.apiModel || "");
+  /* 没改动就不写盘，避免每次关设置都碰一次文件 */
+  if (base === (cfg.apiBase || "") && key === (cfg.apiKey || "") &&
+      model === (cfg.apiModel || "")) {
+    if (!silent) toast("API 设置没有变化");
+    return true;
+  }
+  cfg.apiBase  = base;
+  cfg.apiKey   = key;
+  cfg.apiModel = model;
+  const ok = await store.saveCfg();
+  if (!silent) toast(ok ? "已保存 API 设置" : "保存失败", !ok);
+  return ok;
+}
+
+function toggleApiKeyEye(){
+  const inp = $("apiKey");
+  if (!inp) return;
+  inp.type = inp.type === "password" ? "text" : "password";
+  $("apiKeyEye").textContent = inp.type === "password" ? "显示" : "隐藏";
 }
 
 window.addEventListener("DOMContentLoaded", init);

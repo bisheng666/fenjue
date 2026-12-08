@@ -171,6 +171,8 @@ jobs:
           mkdir -p dist/焚决数据
           python3 - <<'PYEOF'
           import json, re, os
+
+          # ① prompts.json：从 web/data.js 里抽 SEED
           s = open("web/data.js", encoding="utf-8").read()
           m = re.search(r"SEED\s*=\s*(\[[\s\S]*?\]);", s)
           if m:
@@ -178,7 +180,50 @@ jobs:
               out = os.path.join("dist", "焚决数据", "prompts.json")
               json.dump(seed, open(out, "w", encoding="utf-8"),
                         ensure_ascii=False, indent=2)
-              print("初始数据 %d 条 -> %s" % (len(seed), out))
+              print("初始提示词 %d 条 -> %s" % (len(seed), out))
+          else:
+              print("⚠ 没从 data.js 里抽到 SEED")
+
+          # ② config.json：★ 上次打包漏了这个，首次启动配置是空的
+          #    ★★ 注意键名风格 ★★
+          #    前端 app.js 读的是【驼峰】cfg.prefixEnabled / cfg.customBg ...
+          #    而 Python 的 DEFAULT_CONFIG 是【下划线】prefix_enabled ...
+          #    所以不能从 Python 那边取，必须用前端那套驼峰键，
+          #    否则配置写了也读不到（前端会用自己的默认值，等于白写）。
+          cfg = {
+              "scheme": "default",
+              "wallpaper": "",
+              "glassBlur": 18,
+              "glassAlpha": 55,
+              "wpOpacity": 100,
+              "customBg": "#fbfaf8",
+              "customFg": "#3a3733",
+              "customAccent": "#8fa8c8",
+              "locked": True,
+              "lite": False,
+              "prefixEnabled": False,
+              "suffixEnabled": False,
+              "prefixText": "",
+              "suffixText": "",
+          }
+
+          # 前缀/尾缀的默认内容来自 web/data.js（和 Windows 版保持一致）
+          ds = open("web/data.js", encoding="utf-8").read()
+          for key, var in [("prefixText", "DEFAULT_PREFIX_TEXT"),
+                           ("suffixText", "DEFAULT_SUFFIX_TEXT")]:
+              mm = re.search(var + r'\s*=\s*"([\s\S]*?)";', ds)
+              if mm:
+                  try:
+                      cfg[key] = json.loads('"' + mm.group(1) + '"')
+                  except Exception:
+                      cfg[key] = mm.group(1)
+
+          out_c = os.path.join("dist", "焚决数据", "config.json")
+          json.dump(cfg, open(out_c, "w", encoding="utf-8"),
+                    ensure_ascii=False, indent=2)
+          print("初始配置 %d 项 -> %s" % (len(cfg), out_c))
+          print("  前缀 %d 字 / 尾缀 %d 字" %
+                (len(cfg["prefixText"]), len(cfg["suffixText"])))
           PYEOF
 
           cat > "dist/怎么打开.txt" <<'TXTEOF'
@@ -212,13 +257,47 @@ jobs:
           软件由 装杯大王 开发
           TXTEOF
 
-      - name: 9. 打包成 zip（.app 是文件夹，必须压缩才能保留权限）
+      - name: 9. 打包成 zip（★ 必须设 UTF-8 标志，否则 Windows 解压中文乱码）
         run: |
           cd dist
           # ditto 是 macOS 专用，能正确保留 .app 的符号链接和权限
           ditto -c -k --sequesterRsrc --keepParent "焚决提示词库.app" "焚决提示词库-mac.zip"
           # 把数据目录和说明也放进去
           zip -r "焚决提示词库-mac.zip" "焚决数据" "怎么打开.txt"
+
+          # ★★ 关键修复 ★★
+          # macOS 的 ditto / zip 写中文文件名时【不设置 UTF-8 标志位】，
+          # 于是 Windows 自带解压会全部显示成 τäÜσå│... 这种乱码。
+          # macOS 自己解压没问题，但用户很可能在 Windows 上先解压看看，
+          # 所以这里用 Python 重写一遍 zip，把每个条目的 flag_bits 补上 0x800。
+          python3 - <<'PYEOF'
+          import zipfile, os, shutil
+          src = "焚决提示词库-mac.zip"
+          tmp = "焚决提示词库-mac-utf8.zip"
+          zi = zipfile.ZipFile(src)
+          zo = zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6)
+          n = 0
+          for i in zi.infolist():
+              # 条目名在 macOS 上本来就是正确字符串，直接复用
+              z = zipfile.ZipInfo(i.filename, date_time=i.date_time)
+              z.external_attr = i.external_attr          # 保留符号链接/权限位
+              z.compress_type = zipfile.ZIP_DEFLATED
+              z.flag_bits |= 0x800                        # ← UTF-8 标志
+              zo.writestr(z, zi.read(i))
+              n += 1
+          zo.close(); zi.close()
+          os.replace(tmp, src)
+
+          # 验证
+          chk = zipfile.ZipFile(src)
+          bad = [x for x in chk.infolist() if not (x.flag_bits & 0x800)]
+          print("重写完成：%d 个条目，UTF-8 标志缺失 %d 个" % (len(chk.infolist()), len(bad)))
+          if bad:
+              print("✗ 仍有条目缺 UTF-8 标志，Windows 解压会乱码")
+              raise SystemExit(1)
+          chk.close()
+          PYEOF
+
           echo "zip 大小: $(du -sh 焚决提示词库-mac.zip | cut -f1)"
           ls -la
 

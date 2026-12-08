@@ -1129,3 +1129,52 @@ body.slider-drag .slider-val{
   font-weight:600;
 }
 body.slider-drag .slider-label{ color:var(--fg); }
+
+
+/* ============================================================
+   二级页面：提示词优化
+   盖住 .wrap 的列表+详情，保留工具栏/状态栏
+   ============================================================ */
+.opt-page{
+  position:absolute; inset:0; z-index:40;
+  display:none; flex-direction:column;
+  background:color-mix(in srgb, var(--field) var(--panel-a, 78%), transparent);
+  border:1px solid var(--sep-thin);
+  border-radius:var(--r-card);
+  overflow:hidden;
+}
+.opt-page.on{ display:flex; }
+body.no-wallpaper .opt-page{ background:var(--field); }
+
+.opt-head{
+  flex:0 0 auto; display:flex; align-items:center; gap:14px;
+  padding:12px 16px; border-bottom:1px solid var(--sep-thin);
+}
+.opt-title{ flex:1; min-width:0; display:flex; align-items:baseline; gap:10px; white-space:nowrap; }
+.opt-title h1{ font-size:18px; font-weight:600; letter-spacing:.2px; white-space:nowrap; }
+.opt-title .meta{ font-size:12.5px; color:var(--fg-3); overflow:hidden; text-overflow:ellipsis; }
+
+.opt-body{
+  flex:1; min-height:0; display:grid;
+  grid-template-columns:1fr 1fr; gap:14px;
+  padding:14px 16px;
+}
+.opt-col{ display:flex; flex-direction:column; min-width:0; min-height:0; }
+.opt-col .field-label{ margin-bottom:6px; }
+.opt-text{ flex:1; min-height:0; resize:none; }
+.opt-hint{ font-size:12px; color:var(--fg-3); margin-top:6px; line-height:1.5; }
+
+.opt-foot{
+  flex:0 0 auto; display:flex; gap:10px; justify-content:flex-end;
+  padding:12px 16px; border-top:1px solid var(--sep-thin);
+}
+
+.opt-state{ font-size:12.5px; color:var(--fg-3); white-space:nowrap;
+  max-width:42%; overflow:hidden; text-overflow:ellipsis; }
+.opt-state.err{ color:#c0392b; }
+
+@media (max-width:700px){
+  .opt-body{ grid-template-columns:1fr; }
+  .opt-text{ min-height:120px; }
+  .opt-title .meta{ display:none; }
+}

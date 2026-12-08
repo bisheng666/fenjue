@@ -49,6 +49,7 @@
     <button class="btn" id="btnRestore">恢复原始</button>
     <span class="divider"></span>
     <button class="btn" id="btnCustom">自定义</button>
+    <button class="btn" id="btnOptPage" title="打开提示词优化页">✨ 优化</button>
     <span class="divider"></span>
     <button class="btn" id="btnSettings">设置</button>
   </div>
@@ -83,6 +84,42 @@
       </div>
     </div>
     <div class="body-view" id="dBody"></div>
+  </section>
+
+  <!-- ============================================================
+       二级页面：提示词优化
+       独立界面，不改原提示词；左边粘贴原文，右边出优化结果
+       ============================================================ -->
+  <section class="opt-page" id="optPage" aria-hidden="true">
+    <div class="opt-head">
+      <button class="btn" id="optBack">← 返回</button>
+      <div class="opt-title">
+        <h1>提示词优化</h1>
+        <span class="meta">面向 Nano Banana 2 · 图生图</span>
+      </div>
+      <span class="opt-state" id="optState"></span>
+    </div>
+
+    <div class="opt-body">
+      <div class="opt-col">
+        <label class="field-label" for="optSrc">原文 · 粘贴到这里</label>
+        <textarea id="optSrc" class="input textarea opt-text"
+                  placeholder="把原界面复制好的提示词粘贴进来（带前缀/尾缀也没关系）…"></textarea>
+        <div class="opt-hint">建议整段粘贴，包含你平时用的前缀和尾缀。</div>
+      </div>
+      <div class="opt-col">
+        <label class="field-label" for="optOut">优化结果</label>
+        <textarea id="optOut" class="input textarea opt-text"
+                  placeholder="点「开始优化」，结果会实时出现在这里"></textarea>
+        <div class="opt-hint" id="optOutHint">结果可以直接改，复制走下一步用。</div>
+      </div>
+    </div>
+
+    <div class="opt-foot">
+      <button class="btn" id="optClear">清空</button>
+      <button class="btn" id="optCopy">复制结果</button>
+      <button class="btn primary" id="optRun">开始优化</button>
+    </div>
   </section>
 </main>
 
@@ -215,6 +252,36 @@
   <div class="modal">
     <h2>设置</h2>
     <div class="modal-body">
+      <div class="group-title">AI 提示词优化</div>
+      <div class="group">
+        <div class="row">
+          <span class="row-label">API 节点</span>
+          <div class="row-body">
+            <input type="text" id="apiBase" class="input" placeholder="https://api.deepseek.com"
+                   style="flex:1;min-width:0" aria-label="API 节点地址">
+          </div>
+        </div>
+        <div class="row">
+          <span class="row-label">API Key</span>
+          <div class="row-body">
+            <input type="password" id="apiKey" class="input" placeholder="sk-…"
+                   style="flex:1;min-width:0" aria-label="API Key">
+            <button class="btn plain" id="apiKeyEye">显示</button>
+          </div>
+        </div>
+        <div class="row">
+          <span class="row-label">模型</span>
+          <div class="row-body">
+            <input type="text" id="apiModel" class="input" placeholder="deepseek-chat"
+                   style="flex:1;min-width:0" aria-label="模型名">
+          </div>
+        </div>
+        <div class="row-hint">
+          节点填根地址或 /v1 都行，程序会自动补 /chat/completions；也能直接填完整地址。
+          Key 只保存在本机 config.json，不会发到别处。
+        </div>
+      </div>
+
       <div class="group-title">数据位置</div>
       <div class="group">
         <div class="kv"><span>提示词库</span><code id="pPrompts">—</code></div>
@@ -227,6 +294,7 @@
     </div>
     <div class="modal-foot">
       <button class="btn" id="openDataDir">打开数据文件夹</button>
+      <button class="btn" id="settingsSave">保存 API 设置</button>
       <button class="btn primary" id="settingsClose">关闭</button>
     </div>
   </div>

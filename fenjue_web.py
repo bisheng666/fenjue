@@ -6,9 +6,11 @@ HTML/CSS/JS 负责：全部界面（毛玻璃、圆角、动画）
 
 数据文件与 tkinter 版共用，可直接迁移。
 """
+import datetime
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -120,6 +122,7 @@ DATA_FILE = os.path.join(DATA_DIR, "prompts.json")
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 
 DEBUG = bool(os.environ.get("FENJUE_DEBUG"))
+_FAULT_FILE = None
 _LOGF = None
 
 # 当前壁纸路径（由前端通过 set_wallpaper 告知，供 /__wallpaper 直通）
@@ -141,7 +144,10 @@ def _dbg(msg):
         if _LOGF is None:
             _LOGF = open(os.path.join(base_dir(), "fenjue-debug.log"),
                          "a", encoding="utf-8", buffering=1)
-        _LOGF.write(str(msg) + "\n")
+        # ★ 必须带毫秒时间戳：排查"启动到底卡在哪一步"时，
+        #   没有时间戳的日志等于没有日志。
+        stamp = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        _LOGF.write("[%s] %s\n" % (stamp, msg))
     except Exception:
         pass
 
@@ -308,9 +314,54 @@ def _clipboard_write(text):
 # ---------------------------------------------------------------
 # 暴露给 JS 的接口
 # ---------------------------------------------------------------
+def _find_main_hwnd():
+    """找本程序主窗口的 HWND（标题以 APP_NAME 开头）。
+
+    只用来发 WM_CLOSE。刻意不碰 pywebview 的 Window 对象 ——
+    那条路上全是跨线程 Control.Invoke，正是死锁的来源。
+    """
+    if not IS_WIN:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+
+        EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
+                                      wintypes.LPARAM)
+        u32.EnumWindows.argtypes = [EnumProc, wintypes.LPARAM]
+        u32.EnumWindows.restype = wintypes.BOOL
+        u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        u32.GetWindowTextLengthW.restype = ctypes.c_int
+        u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR,
+                                       ctypes.c_int]
+        u32.GetWindowTextW.restype = ctypes.c_int
+        u32.IsWindowVisible.argtypes = [wintypes.HWND]
+        u32.IsWindowVisible.restype = wintypes.BOOL
+
+        found = []
+
+        def cb(hwnd, _):
+            if not u32.IsWindowVisible(hwnd):
+                return True
+            n = u32.GetWindowTextLengthW(hwnd)
+            if n > 0:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                u32.GetWindowTextW(hwnd, buf, n + 1)
+                if buf.value.startswith(APP_NAME):
+                    found.append(hwnd)
+            return True
+
+        u32.EnumWindows(EnumProc(cb), 0)
+        return found[0] if found else None
+    except Exception as e:
+        _dbg("_find_main_hwnd 失败: %r" % (e,))
+        return None
+
+
 class Api:
     def __init__(self):
-        self.window = None
+        self._window = None
 
     # ---- 数据 ----
     def load(self):
@@ -366,7 +417,7 @@ class Api:
     # ---- 文件对话框 ----
     def open_dialog(self):
         try:
-            res = self.window.create_file_dialog(
+            res = self._window.create_file_dialog(
                 webview.OPEN_DIALOG,
                 allow_multiple=False,
                 file_types=("JSON 备份 (*.json)", "所有文件 (*.*)"))
@@ -378,7 +429,7 @@ class Api:
 
     def save_dialog(self, default_name):
         try:
-            res = self.window.create_file_dialog(
+            res = self._window.create_file_dialog(
                 webview.SAVE_DIALOG,
                 save_filename=default_name,
                 file_types=("JSON 备份 (*.json)", "所有文件 (*.*)"))
@@ -390,7 +441,7 @@ class Api:
 
     def open_image(self):
         try:
-            res = self.window.create_file_dialog(
+            res = self._window.create_file_dialog(
                 webview.OPEN_DIALOG,
                 allow_multiple=False,
                 file_types=("图片 (*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif)",
@@ -469,7 +520,7 @@ class Api:
     def win_state(self):
         """返回窗口位置/尺寸/是否最大化，供前端计算拖动与拉伸"""
         try:
-            w = self.window
+            w = self._window
             return {"x": int(w.x), "y": int(w.y),
                     "w": int(w.width), "h": int(w.height),
                     "max": bool(getattr(self, "_maxed", False))}
@@ -482,7 +533,7 @@ class Api:
         try:
             if getattr(self, "_maxed", False):
                 return False          # 最大化状态下不允许拖
-            self.window.move(int(x), int(y))
+            self._window.move(int(x), int(y))
             return True
         except Exception as e:
             _dbg("win_move 失败: %r" % (e,))
@@ -527,7 +578,7 @@ class Api:
             if fix_bottom:
                 fp |= FixPoint.SOUTH
 
-            self.window.resize(w, h, fp)
+            self._window.resize(w, h, fp)
             return True
         except Exception as e:
             _dbg("win_resize 失败: %r" % (e,))
@@ -535,7 +586,7 @@ class Api:
 
     def win_minimize(self):
         try:
-            self.window.minimize()
+            self._window.minimize()
             return True
         except Exception as e:
             _dbg("win_minimize 失败: %r" % (e,))
@@ -545,10 +596,10 @@ class Api:
         """最大化 / 还原，返回切换后的状态（True = 已最大化）"""
         try:
             if getattr(self, "_maxed", False):
-                self.window.restore()
+                self._window.restore()
                 self._maxed = False
             else:
-                self.window.maximize()
+                self._window.maximize()
                 self._maxed = True
             return self._maxed
         except Exception as e:
@@ -557,17 +608,70 @@ class Api:
 
     def win_toggle_fullscreen(self):
         try:
-            self.window.toggle_fullscreen()
+            self._window.toggle_fullscreen()
             return True
         except Exception as e:
             _dbg("win_toggle_fullscreen 失败: %r" % (e,))
             return False
 
     def win_close(self):
+        """关闭窗口。
+
+        ★ 用 Win32 的 WM_CLOSE，而不是 window.destroy()。
+
+        destroy() 内部是 `Control.Invoke(_close)` —— 同步切到 UI 线程并
+        等它返回；而 _close() 里又会 `Application.Exit()` 把消息循环停掉。
+        那个 Invoke 就永远等不到返回，窗口立刻"未响应"，点关闭关不掉，
+        只能去任务管理器强杀 —— 也就是"用完了关不掉，只能重开一遍"。
+
+        发 WM_CLOSE 是纯 Windows 消息，走 WinForms 自己的关闭流程
+        （FormClosing → on_close → Application.Exit），全程都在 UI 线程里，
+        没有任何跨线程等待，所以不会死锁。
+        """
+        if IS_WIN:
+            try:
+                hwnd = _find_main_hwnd()
+                if hwnd:
+                    import ctypes
+                    u32 = ctypes.WinDLL("user32", use_last_error=True)
+                    u32.PostMessageW.argtypes = [ctypes.c_void_p,
+                                                 ctypes.c_uint,
+                                                 ctypes.c_void_p,
+                                                 ctypes.c_void_p]
+                    u32.PostMessageW.restype = ctypes.c_int
+                    u32.IsWindow.argtypes = [ctypes.c_void_p]
+                    u32.IsWindow.restype = ctypes.c_int
+                    u32.PostMessageW(hwnd, 0x0010, None, None)   # WM_CLOSE
+                    _dbg("win_close: 已发送 WM_CLOSE")
+
+                    # ★ 看门狗：窗口 3 秒内没消失就硬退。
+                    #   WebView2 偶尔会把关闭流程拖住十几秒，用户看到的
+                    #   就是"点了关闭没反应"。数据每次编辑都已落盘，
+                    #   硬退不丢东西，代价只是下次启动多花点时间重建缓存。
+                    def _force():
+                        time.sleep(3.0)
+                        try:
+                            if u32.IsWindow(hwnd):
+                                _dbg("win_close: 3 秒仍未关闭，强制结束")
+                                os._exit(0)
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_force, daemon=True).start()
+                    return True
+            except Exception as e:
+                _dbg("win_close 发送 WM_CLOSE 失败: %r" % (e,))
+
+        # 兜底（非 Windows / 没找到窗口）：异步 destroy
+        def _later():
+            time.sleep(0.35)
+            try:
+                self._window.destroy()
+            except Exception as e:
+                _dbg("win_close 兜底 destroy 失败: %r" % (e,))
+
         try:
-            _dbg("win_close: 准备 destroy")
-            self.window.destroy()
-            _dbg("win_close: destroy 已调用")
+            threading.Thread(target=_later, daemon=True).start()
             return True
         except Exception as e:
             _dbg("win_close 失败: %r" % (e,))
@@ -620,6 +724,9 @@ class _QuietHandler(http.server.SimpleHTTPRequestHandler):
         return super().do_HEAD()
 
     def _serve_index(self):
+        # 这是"窗口出现"到"页面真正开始加载"的分界点。
+        # 记下来才能区分：用户看到的空白是窗口刚建好，还是页面还没来。
+        _startup_log("页面请求 index.html")
         try:
             with open(os.path.join(self.directory, "index.html"),
                       "r", encoding="utf-8") as f:
@@ -709,8 +816,229 @@ def start_server(directory):
 
 
 # ---------------------------------------------------------------
+# 单实例
+#
+# ★ 为什么必须有这一段：
+#   程序把 WebView2 的用户数据目录固定成 exe 同级的「缓存\EBWebView」。
+#   这个目录是【独占】的 —— 一个进程占着，另一个进程就初始化不起来。
+#   于是第二个实例的窗口虽然会冒出来，但 WebView2 永远起不来，
+#   UI 线程直接死锁，Windows 判定「无响应」。
+#   用户看到的就是：打开后一直转圈，关掉再开一遍才能用。
+#
+#   而它特别容易被触发：第一次双击后界面要 2~3 秒才出来，
+#   用户以为没点到、又双击了一次 —— 第二个实例就死在那儿了。
+#
+#   解决办法只有两个：要么单实例（这里），要么每个实例各用一份 profile。
+#   选单实例：只留一个窗口，第二次双击 = 把已有窗口调到前面。
+# ---------------------------------------------------------------
+MUTEX_NAME = "FenjuePromptLibraryWeb.SingleInstance.v2"
+_MUTEX_HANDLE = None
+_LOCK_FILE = None
+
+
+def acquire_single_instance():
+    """尝试占住「唯一实例」的位置。
+
+    返回 True  = 我是第一个，可以继续启动。
+    返回 False = 已经有一个在跑，本进程应该退出。
+    """
+    global _MUTEX_HANDLE, _LOCK_FILE
+    if IS_WIN:
+        try:
+            import ctypes
+            from ctypes import wintypes
+            # ★ 必须 use_last_error=True，否则 GetLastError 会被 ctypes
+            #   自己的中间调用覆盖掉，拿到的错误码不可信。
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL,
+                                         wintypes.LPCWSTR]
+            k32.CreateMutexW.restype = wintypes.HANDLE
+            h = k32.CreateMutexW(None, False, MUTEX_NAME)
+            if not h:
+                _dbg("CreateMutexW 失败，跳过单实例检查")
+                return True
+            # ★ 句柄必须一直持有：一旦释放，锁就没了，后面拦不住第二个实例。
+            _MUTEX_HANDLE = h
+            return ctypes.get_last_error() != 183      # ERROR_ALREADY_EXISTS
+        except Exception as e:
+            _dbg("单实例检查异常: %r" % (e,))
+            return True
+
+    # macOS / Linux：用文件锁
+    try:
+        import fcntl
+        p = os.path.join(tempfile.gettempdir(), MUTEX_NAME + ".lock")
+        _LOCK_FILE = open(p, "a+")
+        fcntl.flock(_LOCK_FILE.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except Exception:
+        return False
+
+
+def focus_existing_window(timeout=12.0):
+    """把已经在跑的那个窗口调到最前。
+
+    ★ 超时为什么给到 12 秒：
+      第一次双击后，窗口要 1~3 秒才建出来。用户往往以为没点中，
+      于是又点一次 —— 那个进程会走到这里。如果只等 3 秒就放弃退出，
+      用户看到的仍然是"怎么点都没反应"，只能继续连点。
+      给足 12 秒，保证"补的那一下"一定能把即将出现的窗口拉到前台。
+    """
+    if not IS_WIN:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+
+        EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
+                                      wintypes.LPARAM)
+        # ★ 64 位下 HWND 是指针，argtypes 不声明就会按 int 截断，
+        #   枚举出来的句柄全是无效值。
+        u32.EnumWindows.argtypes = [EnumProc, wintypes.LPARAM]
+        u32.EnumWindows.restype = wintypes.BOOL
+        u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        u32.GetWindowTextLengthW.restype = ctypes.c_int
+        u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR,
+                                       ctypes.c_int]
+        u32.GetWindowTextW.restype = ctypes.c_int
+        u32.IsWindowVisible.argtypes = [wintypes.HWND]
+        u32.IsWindowVisible.restype = wintypes.BOOL
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.ShowWindow.restype = wintypes.BOOL
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
+        u32.BringWindowToTop.argtypes = [wintypes.HWND]
+        u32.BringWindowToTop.restype = wintypes.BOOL
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        u32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND, ctypes.POINTER(ctypes.c_uint32)]
+        u32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+        u32.AttachThreadInput.argtypes = [ctypes.c_uint32,
+                                          ctypes.c_uint32,
+                                          wintypes.BOOL]
+        u32.AttachThreadInput.restype = wintypes.BOOL
+
+        def activate(h):
+            """把窗口强制拉到前台。
+
+            ★ 只调 SetForegroundWindow 是不够的。
+              Windows 有"防焦点窃取"：后台进程调用它会被静默忽略，
+              窗口只会在任务栏闪一下、不会真的前置 —— 用户看到的就是
+              "我点了啊，怎么还是不出来"，于是继续连点。
+              必须先把自己线程的输入队列附加到当前前台线程和目标窗口
+              线程上，系统才认可这次焦点切换。
+            """
+            try:
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                cur = int(k32.GetCurrentThreadId())
+                fg = u32.GetForegroundWindow()
+                fg_tid = u32.GetWindowThreadProcessId(fg, None) if fg else 0
+                tg_tid = u32.GetWindowThreadProcessId(h, None)
+                attached = []
+                try:
+                    for tid in (fg_tid, tg_tid):
+                        if tid and tid != cur:
+                            if u32.AttachThreadInput(cur, tid, True):
+                                attached.append(tid)
+                    u32.ShowWindow(h, 9)          # SW_RESTORE
+                    u32.BringWindowToTop(h)
+                    u32.SetForegroundWindow(h)
+                finally:
+                    for tid in attached:
+                        u32.AttachThreadInput(cur, tid, False)
+            except Exception as e:
+                _dbg("activate 失败: %r" % (e,))
+
+        def find():
+            hits = []
+
+            def cb(hwnd, _):
+                if not u32.IsWindowVisible(hwnd):
+                    return True
+                n = u32.GetWindowTextLengthW(hwnd)
+                if n > 0:
+                    buf = ctypes.create_unicode_buffer(n + 1)
+                    u32.GetWindowTextW(hwnd, buf, n + 1)
+                    if buf.value.startswith(APP_NAME):
+                        hits.append(hwnd)
+                return True
+
+            u32.EnumWindows(EnumProc(cb), 0)
+            return hits
+
+        # 第一个实例可能还在启动（窗口还没建出来），给它几秒钟
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            hits = find()
+            if hits:
+                for h in hits:
+                    activate(h)
+                return True
+            time.sleep(0.15)
+        return False
+    except Exception as e:
+        _dbg("激活已有窗口失败: %r" % (e,))
+        return False
+
+
+def _startup_log(msg):
+    """启动/关闭时间线，永远写盘（不看 DEBUG）。
+
+    ★ 为什么必须无条件写：
+      "重启后第一次打开卡住"这类问题，用户没法在卡住的当下导出日志，
+      事后又什么都留不下。有了这条时间线，至少能区分
+      "根本没起来" / "起来了但窗口很久不响应" / "正常"，以及差多少毫秒。
+      文件超过 200KB 就重开，不会无限增长。
+    """
+    try:
+        p = os.path.join(base_dir(), "fenjue-startup.log")
+        if os.path.isfile(p) and os.path.getsize(p) > 200 * 1024:
+            os.remove(p)
+        with open(p, "a", encoding="utf-8") as f:
+            f.write("%s  %s\n" % (
+                datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                msg))
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------
 def main():
+    t0 = time.time()
     ensure_dir()
+    _startup_log("=== 启动 ===  frozen=%s" % getattr(sys, "frozen", False))
+
+    # ★ 卡死现场自动留证：每 5 秒把所有线程的调用栈 dump 到
+    #   fenjue-stacks.log，只在前 120 秒开（启动期最容易出问题）。
+    #   设 FENJUE_NOFAULT=1 可以关掉。
+    #
+    #   注意：这里【不能】提前 import webview.platforms.edgechromium
+    #   去 patch clear_user_data —— 那会过早初始化 .NET/CLR，
+    #   反而改变 pywebview 的初始化顺序。补丁挪到窗口 shown 之后再打。
+    if not os.environ.get("FENJUE_NOFAULT"):
+        global _FAULT_FILE
+        try:
+            import faulthandler
+            _FAULT_FILE = open(os.path.join(base_dir(), "fenjue-stacks.log"),
+                               "w", encoding="utf-8", buffering=1)
+            faulthandler.dump_traceback_later(5, repeat=True,
+                                              file=_FAULT_FILE)
+            # ★ Timer 必须是 daemon，否则它会吊住进程不让退出
+            _ft = threading.Timer(
+                120, faulthandler.cancel_dump_traceback_later)
+            _ft.daemon = True
+            _ft.start()
+        except Exception as e:
+            _startup_log("faulthandler 启用失败: %r" % (e,))
+
+    # ★ 先抢单实例，再碰任何窗口/WebView2 资源。
+    if not acquire_single_instance():
+        _dbg("已有实例在运行 → 激活它，本进程退出")
+        ok = focus_existing_window()
+        print("焚决已经在运行了。" + ("" if ok else "（没找到窗口，可能正在启动）"))
+        return
+
     root = web_dir()
     index = os.path.join(root, "index.html")
     _dbg("=== 启动 ===")
@@ -754,8 +1082,54 @@ def main():
         easy_drag=False,
     )
     _dbg("窗口风格: %s" % ("自绘(无边框)" if use_custom_chrome else "原生标题栏"))
-    api.window = window
+    api._window = window
     _dbg("窗口已创建，进入 start()")
+
+    # 窗口真正显示之后：
+    #   ① 记下启动耗时（判断"慢"还是"卡死"的关键数据）
+    #   ② 打补丁禁止关闭时 rmtree 缓存目录
+    #      —— 必须等 edgechromium 已导入后再打，否则会提前初始化 .NET
+    def _on_shown():
+        try:
+            _startup_log("窗口 shown，耗时 %.0f ms"
+                         % ((time.time() - t0) * 1000))
+        except Exception:
+            pass
+        try:
+            from webview.platforms.edgechromium import EdgeChrome
+            EdgeChrome.clear_user_data = lambda self: None
+            _startup_log("已禁用 clear_user_data（保留缓存）")
+        except Exception as e:
+            _startup_log("禁用 clear_user_data 失败: %r" % (e,))
+
+    try:
+        window.events.shown += _on_shown
+    except Exception as e:
+        _startup_log("注册 shown 事件失败: %r" % (e,))
+
+    # ★ 窗口一关就尽快退出进程。
+    #
+    #   实测：窗口 350ms 就消失了，但进程还要挂 7~8 秒做收尾
+    #   （WebView2 浏览器进程退出 + Python 清理）。这 7 秒里单实例锁
+    #   一直被占着 —— 用户关掉窗口后想马上再打开，新进程就被这把锁
+    #   挡住，白等 12 秒后静默退出，表现就是"点了没反应、打不开"。
+    #
+    #   数据在每次编辑时就已经落盘，提前退出不会丢东西；
+    #   留 0.6 秒是给 WebView2 把缓存写回磁盘的时间。
+    def _on_closed():
+        _startup_log("窗口已关闭，0.6 秒后退出进程")
+
+        def _exit():
+            time.sleep(0.6)
+            os._exit(0)
+
+        th = threading.Thread(target=_exit, daemon=True)
+        th.start()
+
+    try:
+        window.events.closed += _on_closed
+    except Exception as e:
+        _startup_log("注册 closed 事件失败: %r" % (e,))
 
     # WebView2 的用户数据目录默认写 %APPDATA%\pywebview，时间久了会攒到几百 MB。
     # 固定到程序自己的目录（便携 + 换机器能一起带走）。
@@ -766,14 +1140,42 @@ def main():
         storage = None
     _dbg("storage_path = %r" % (storage,))
 
+    # ★ private_mode 千万不要动，保持 pywebview 的默认值 True。
+    #   有两点是实测踩出来的：
+    #   1) 改成 False（持久化 profile）后，WebView2 要初始化整份用户数据
+    #      （组件、扩展、服务全都要建），UI 线程会被堵住十秒以上，
+    #      Windows 直接判定"无响应"——比它要治的毛病更严重。
+    #   2) 私用模式确实会在关闭时把 profile 目录 rmtree 掉，
+    #      导致下次启动要从零重建、慢一点；但那是"慢"，不是"卡死"，
+    #      二者之间宁可要慢。真正让用户卡死的是双实例抢目录，
+    #      那个已经用上面的单实例锁从根上解决了。
+    _startup_log("准备 webview.start，耗时 %.0f ms"
+                 % ((time.time() - t0) * 1000))
     try:
         webview.start(debug=DEBUG, storage_path=storage)
     except TypeError:
         # 老版本 pywebview 不认 storage_path，退回默认
         _dbg("storage_path 不被支持，改用默认")
         webview.start(debug=DEBUG)
-    except Exception as e:
-        _dbg("webview.start 异常: %r" % (e,))
+    except Exception:
+        # ★ 这里绝对不能静默吞掉。
+        #   打包成 --windowed 后没有控制台，一旦在这里吞掉异常，
+        #   用户看到的就是"双击一下、窗口没出来"，而日志里一片空白。
+        #   所以：不管 DEBUG 开没开，异常都要落一个 fenjue-error.log。
+        import traceback
+        msg = traceback.format_exc()
+        _dbg("webview.start 异常:\n" + msg)
+        try:
+            with open(os.path.join(base_dir(), "fenjue-error.log"),
+                      "a", encoding="utf-8") as f:
+                f.write(datetime.datetime.now().isoformat(timespec="seconds")
+                        + "\n" + msg + "\n")
+        except Exception:
+            pass
+        try:
+            print(msg, file=sys.stderr)
+        except Exception:
+            pass
     finally:
         _dbg("=== 退出 ===")
         try:
