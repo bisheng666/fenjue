@@ -35,9 +35,9 @@ on:
 
 jobs:
   build-macos:
-    # macos-14 = Apple Silicon (M1)，原生 arm64
+    # macos-15 = Apple Silicon (M1)，原生 arm64
     # 想用更新的机器可以换 macos-15（M2/M3）
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - name: 1. 取出代码
